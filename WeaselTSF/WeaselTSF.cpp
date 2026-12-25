@@ -102,7 +102,7 @@ STDMETHODIMP WeaselTSF::Activate(ITfThreadMgr* pThreadMgr,
 STDMETHODIMP WeaselTSF::Deactivate() {
   _UninitExternalTemplateWindow();
   _StopCloudPolling();
-  m_client.EndSession();
+  m_client.Disconnect();
 
   _InitTextEditSink(com_ptr<ITfDocumentMgr>());
 
@@ -115,7 +115,7 @@ STDMETHODIMP WeaselTSF::Deactivate() {
 
   _UninitCompartment();
 
-  _UninitThreadMgrEventSink();
+  _UninitThreadFocusSink();
 
   _pThreadMgr = NULL;
 
@@ -230,20 +230,24 @@ STDMETHODIMP WeaselTSF::OnKillThreadFocus() {
 }
 BOOL WeaselTSF::_InitThreadFocusSink() {
   com_ptr<ITfSource> pSource;
-  if (FAILED(_pThreadMgr->QueryInterface(&pSource)))
+  if (!_pThreadMgr || FAILED(_pThreadMgr->QueryInterface(&pSource)))
     return FALSE;
   if (FAILED(pSource->AdviseSink(IID_ITfThreadFocusSink,
                                  (ITfThreadFocusSink*)this,
-                                 &_dwThreadFocusSinkCookie)))
+                                 &_dwThreadFocusSinkCookie))) {
+    _dwThreadFocusSinkCookie = TF_INVALID_COOKIE;
     return FALSE;
+  }
   return TRUE;
 }
 void WeaselTSF::_UninitThreadFocusSink() {
+  if (_dwThreadFocusSinkCookie == TF_INVALID_COOKIE || !_pThreadMgr)
+    return;
   com_ptr<ITfSource> pSource;
-  if (FAILED(_pThreadMgr->QueryInterface(&pSource)))
-    return;
-  if (FAILED(pSource->UnadviseSink(_dwThreadFocusSinkCookie)))
-    return;
+  if (SUCCEEDED(_pThreadMgr->QueryInterface(&pSource))) {
+    pSource->UnadviseSink(_dwThreadFocusSinkCookie);
+  }
+  _dwThreadFocusSinkCookie = TF_INVALID_COOKIE;
 }
 
 STDMETHODIMP WeaselTSF::OnActivated(REFCLSID clsid,

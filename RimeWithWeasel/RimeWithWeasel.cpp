@@ -317,12 +317,47 @@ void RimeWithWeaselHandler::Finalize() {
   rime_api->finalize();
 }
 
+void RimeWithWeaselHandler::_CleanupStaleSessions() {
+  if (m_disabled)
+    return;
+  if (RIME_API_AVAILABLE(rime_api, cleanup_stale_sessions)) {
+    rime_api->cleanup_stale_sessions();
+  }
+  for (auto it = m_session_status_map.begin();
+       it != m_session_status_map.end();) {
+    const RimeSessionId session_id = it->second.session_id;
+    if (!session_id || !rime_api->find_session(session_id)) {
+      if (session_id) {
+        if (m_cloud)
+          m_cloud->Cancel(session_id);
+        m_cloud_queries.erase(session_id);
+      }
+      if (m_active_session == it->first)
+        m_active_session = 0;
+      it = m_session_status_map.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
 DWORD RimeWithWeaselHandler::FindSession(WeaselSessionId ipc_id) {
   if (m_disabled)
     return 0;
-  Bool found = rime_api->find_session(to_session_id(ipc_id));
-  DLOG(INFO) << "Find session: session_id = " << to_session_id(ipc_id)
+  const RimeSessionId session_id = to_session_id(ipc_id);
+  if (!session_id)
+    return 0;
+  Bool found = rime_api->find_session(session_id);
+  DLOG(INFO) << "Find session: session_id = " << session_id
              << ", found = " << found;
+  if (!found) {
+    if (m_cloud)
+      m_cloud->Cancel(session_id);
+    m_cloud_queries.erase(session_id);
+    m_session_status_map.erase(ipc_id);
+    if (m_active_session == ipc_id)
+      m_active_session = 0;
+  }
   return found ? (ipc_id) : 0;
 }
 
@@ -333,6 +368,7 @@ DWORD RimeWithWeaselHandler::AddSession(LPWSTR buffer, EatLine eat) {
     if (m_disabled)
       return 0;
   }
+  _CleanupStaleSessions();
   RimeSessionId session_id = (RimeSessionId)rime_api->create_session();
   if (m_global_ascii_mode) {
     for (const auto& pair : m_session_status_map) {
@@ -382,18 +418,25 @@ DWORD RimeWithWeaselHandler::AddSession(LPWSTR buffer, EatLine eat) {
 }
 
 DWORD RimeWithWeaselHandler::RemoveSession(WeaselSessionId ipc_id) {
-  if (m_ui)
+  if (m_ui && (ipc_id == m_active_session || m_active_session == 0))
     m_ui->Hide();
   if (m_disabled)
     return 0;
-  DLOG(INFO) << "Remove session: session_id = " << to_session_id(ipc_id);
+  const auto it = m_session_status_map.find(ipc_id);
+  if (it == m_session_status_map.end())
+    return 0;
+  const RimeSessionId session_id = it->second.session_id;
+  DLOG(INFO) << "Remove session: session_id = " << session_id;
   // TODO: force committing? otherwise current composition would be lost
-  if (m_cloud)
-    m_cloud->Cancel(to_session_id(ipc_id));
-  m_cloud_queries.erase(to_session_id(ipc_id));
-  rime_api->destroy_session(to_session_id(ipc_id));
-  m_session_status_map.erase(ipc_id);
-  m_active_session = 0;
+  if (session_id) {
+    if (m_cloud)
+      m_cloud->Cancel(session_id);
+    m_cloud_queries.erase(session_id);
+    rime_api->destroy_session(session_id);
+  }
+  m_session_status_map.erase(it);
+  if (m_active_session == ipc_id)
+    m_active_session = 0;
   return 0;
 }
 
@@ -432,7 +475,10 @@ void RimeWithWeaselHandler::UpdateColorTheme(BOOL darkMode) {
       rime_api->free_status(&status);
     }
   }
-  m_ui->style() = get_session_status(m_active_session).style;
+  if (SessionStatus* active = find_session_status(m_active_session))
+    m_ui->style() = active->style;
+  else
+    m_ui->style() = m_base_style;
 }
 
 BOOL RimeWithWeaselHandler::ProcessKeyEvent(KeyEvent keyEvent,
@@ -443,6 +489,8 @@ BOOL RimeWithWeaselHandler::ProcessKeyEvent(KeyEvent keyEvent,
   if (m_disabled)
     return FALSE;
   RimeSessionId session_id = to_session_id(ipc_id);
+  if (!session_id)
+    return FALSE;
   const UINT split_modifier = keyEvent.mask & weasel::kSnippetPunctCommitMask;
   // Retain the physical key identity if candidate navigation remaps it.
   const UINT split_code = keyEvent.keycode;
@@ -538,7 +586,10 @@ void RimeWithWeaselHandler::CommitComposition(WeaselSessionId ipc_id) {
   DLOG(INFO) << "Commit composition: ipc_id = " << ipc_id;
   if (m_disabled)
     return;
-  rime_api->commit_composition(to_session_id(ipc_id));
+  const RimeSessionId session_id = to_session_id(ipc_id);
+  if (!session_id)
+    return;
+  rime_api->commit_composition(session_id);
   _UpdateUI(ipc_id);
   m_active_session = ipc_id;
 }
@@ -547,7 +598,10 @@ void RimeWithWeaselHandler::ClearComposition(WeaselSessionId ipc_id) {
   DLOG(INFO) << "Clear composition: ipc_id = " << ipc_id;
   if (m_disabled)
     return;
-  rime_api->clear_composition(to_session_id(ipc_id));
+  const RimeSessionId session_id = to_session_id(ipc_id);
+  if (!session_id)
+    return;
+  rime_api->clear_composition(session_id);
   _UpdateUI(ipc_id);
   m_active_session = ipc_id;
 }
@@ -559,7 +613,10 @@ void RimeWithWeaselHandler::SelectCandidateOnCurrentPage(
              << ", index = " << index;
   if (m_disabled)
     return;
-  rime_api->select_candidate_on_current_page(to_session_id(ipc_id), index);
+  const RimeSessionId session_id = to_session_id(ipc_id);
+  if (!session_id)
+    return;
+  rime_api->select_candidate_on_current_page(session_id, index);
 }
 
 bool RimeWithWeaselHandler::HighlightCandidateOnCurrentPage(
@@ -568,8 +625,10 @@ bool RimeWithWeaselHandler::HighlightCandidateOnCurrentPage(
     EatLine eat) {
   DLOG(INFO) << "highlight candidate on current page, ipc_id = " << ipc_id
              << ", index = " << index;
-  bool res = rime_api->highlight_candidate_on_current_page(
-      to_session_id(ipc_id), index);
+  const RimeSessionId session_id = to_session_id(ipc_id);
+  if (!session_id)
+    return false;
+  bool res = rime_api->highlight_candidate_on_current_page(session_id, index);
   _Respond(ipc_id, eat);
   _UpdateUI(ipc_id);
   return res;
@@ -580,7 +639,10 @@ bool RimeWithWeaselHandler::ChangePage(bool backward,
                                        EatLine eat) {
   DLOG(INFO) << "change page, ipc_id = " << ipc_id
              << (backward ? "backward" : "foreward");
-  bool res = rime_api->change_page(to_session_id(ipc_id), backward);
+  const RimeSessionId session_id = to_session_id(ipc_id);
+  if (!session_id)
+    return false;
+  bool res = rime_api->change_page(session_id, backward);
   _Respond(ipc_id, eat);
   _UpdateUI(ipc_id);
   return res;
@@ -589,7 +651,7 @@ bool RimeWithWeaselHandler::ChangePage(bool backward,
 void RimeWithWeaselHandler::FocusIn(DWORD client_caps, WeaselSessionId ipc_id) {
   DLOG(INFO) << "Focus in: ipc_id = " << ipc_id
              << ", client_caps = " << client_caps;
-  if (m_disabled)
+  if (m_disabled || !to_session_id(ipc_id))
     return;
   _UpdateUI(ipc_id);
   m_active_session = ipc_id;
@@ -597,13 +659,15 @@ void RimeWithWeaselHandler::FocusIn(DWORD client_caps, WeaselSessionId ipc_id) {
 
 void RimeWithWeaselHandler::FocusOut(DWORD param, WeaselSessionId ipc_id) {
   const auto session = to_session_id(ipc_id);
-  if (m_cloud)
-    m_cloud->Cancel(session);
-  m_cloud_queries.erase(session);
-  rime_api->set_property(session, "cloud_native_identity", "");
-  rime_api->set_property(session, "cloud_native_response", "");
-  rime_api->set_property(session, "cloud_pending", "");
-  rime_api->set_property(session, "weasel_caret", "");
+  if (session) {
+    if (m_cloud)
+      m_cloud->Cancel(session);
+    m_cloud_queries.erase(session);
+    rime_api->set_property(session, "cloud_native_identity", "");
+    rime_api->set_property(session, "cloud_native_response", "");
+    rime_api->set_property(session, "cloud_pending", "");
+    rime_api->set_property(session, "weasel_caret", "");
+  }
   DLOG(INFO) << "Focus out: ipc_id = " << ipc_id;
   if (m_ui)
     m_ui->Hide();
@@ -645,7 +709,7 @@ void RimeWithWeaselHandler::UpdateInputPosition(RECT const& rc,
     }
     rime_api->set_property(session_id, "weasel_caret", caret.c_str());
   }
-  if (m_active_session != ipc_id) {
+  if (session_id && m_active_session != ipc_id) {
     _UpdateUI(ipc_id);
     m_active_session = ipc_id;
   }
@@ -875,11 +939,12 @@ void RimeWithWeaselHandler::_UpdateUI(WeaselSessionId ipc_id) {
 
   _GetStatus(weasel_status, ipc_id, weasel_context);
 
-  SessionStatus& session_status = get_session_status(ipc_id);
-  if (rime_api->get_option(session_id, "inline_preedit"))
-    session_status.style.client_caps |= INLINE_PREEDIT_CAPABLE;
-  else
-    session_status.style.client_caps &= ~INLINE_PREEDIT_CAPABLE;
+  if (SessionStatus* session_status = find_session_status(ipc_id)) {
+    if (session_id && rime_api->get_option(session_id, "inline_preedit"))
+      session_status->style.client_caps |= INLINE_PREEDIT_CAPABLE;
+    else
+      session_status->style.client_caps &= ~INLINE_PREEDIT_CAPABLE;
+  }
 
   if (!_ShowMessage(weasel_context, weasel_status)) {
     m_ui->Hide();
@@ -900,7 +965,10 @@ void RimeWithWeaselHandler::_UpdateUI(WeaselSessionId ipc_id) {
 void RimeWithWeaselHandler::_LoadSchemaSpecificSettings(
     WeaselSessionId ipc_id,
     const std::string& schema_id) {
-  SessionStatus& session_status = get_session_status(ipc_id);
+  SessionStatus* p_session_status = find_session_status(ipc_id);
+  if (!p_session_status)
+    return;
+  SessionStatus& session_status = *p_session_status;
   session_status.cursor_jump_config = m_base_cursor_jump_config;
   if (!m_ui)
     return;
@@ -1011,7 +1079,10 @@ void RimeWithWeaselHandler::_LoadSchemaSpecificSettings(
 
 void RimeWithWeaselHandler::_LoadAppInlinePreeditSet(WeaselSessionId ipc_id,
                                                      bool ignore_app_name) {
-  SessionStatus& session_status = get_session_status(ipc_id);
+  SessionStatus* p_session_status = find_session_status(ipc_id);
+  if (!p_session_status || !p_session_status->session_id)
+    return;
+  SessionStatus& session_status = *p_session_status;
   RimeSessionId session_id = session_status.session_id;
   static char _app_name[50];
   rime_api->get_property(session_id, "client_app", _app_name,
@@ -1141,7 +1212,10 @@ bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id, EatLine eat) {
   std::vector<const char*> actions;
   actions.reserve(8);
 
-  SessionStatus& session_status = get_session_status(ipc_id);
+  SessionStatus* p_session_status = find_session_status(ipc_id);
+  if (!p_session_status || !p_session_status->session_id)
+    return false;
+  SessionStatus& session_status = *p_session_status;
   RimeSessionId session_id = session_status.session_id;
   char client_app[64] = {0};
   const bool word_probe =
@@ -2296,7 +2370,10 @@ static void _LoadAppOptions(RimeConfig* config,
 void RimeWithWeaselHandler::_GetStatus(Status& stat,
                                        WeaselSessionId ipc_id,
                                        Context& ctx) {
-  SessionStatus& session_status = get_session_status(ipc_id);
+  SessionStatus* p_session_status = find_session_status(ipc_id);
+  if (!p_session_status || !p_session_status->session_id)
+    return;
+  SessionStatus& session_status = *p_session_status;
   RimeSessionId session_id = session_status.session_id;
   RIME_STRUCT(RimeStatus, status);
   if (rime_api->get_status(session_id, &status)) {
@@ -2368,7 +2445,10 @@ void RimeWithWeaselHandler::_GetContext(Context& weasel_context,
 void RimeWithWeaselHandler::_UpdateInlinePreeditStatus(WeaselSessionId ipc_id) {
   if (!m_ui)
     return;
-  SessionStatus& session_status = get_session_status(ipc_id);
+  SessionStatus* p_session_status = find_session_status(ipc_id);
+  if (!p_session_status || !p_session_status->session_id)
+    return;
+  SessionStatus& session_status = *p_session_status;
   RimeSessionId session_id = session_status.session_id;
   // set inline_preedit option
   bool inline_preedit = session_status.style.inline_preedit;

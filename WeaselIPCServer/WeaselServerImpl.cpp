@@ -11,17 +11,21 @@ class PipeServer : public PipeChannel<DWORD, PipeMessage> {
  public:
   using ServerRunner = std::function<void()>;
   using Respond = std::function<void(Msg)>;
-  using ServerHandler = std::function<void(PipeMessage, Respond)>;
+  using ServerHandler = std::function<void(HANDLE, PipeMessage, Respond)>;
+  using DisconnectHandler = std::function<void(HANDLE)>;
 
   PipeServer(std::wstring&& pn_cmd, SECURITY_ATTRIBUTES* s);
 
  public:
-  void Listen(ServerHandler const& handler);
+  void Listen(ServerHandler const& handler,
+              DisconnectHandler const& on_disconnect = {});
   /* Get a server runner */
   ServerRunner GetServerRunner(ServerHandler const& handler);
 
  private:
-  void _ProcessPipeThread(HANDLE pipe, ServerHandler const& handler);
+  void _ProcessPipeThread(HANDLE pipe,
+                          ServerHandler const& handler,
+                          DisconnectHandler const& on_disconnect);
 };
 }  // namespace weasel
 
@@ -102,6 +106,7 @@ LRESULT ServerImpl::OnEndSystemSession(UINT uMsg,
                                        LPARAM lParam,
                                        BOOL& bHandled) {
   if (m_pRequestHandler) {
+    m_sessionPipeMap.clear();
     m_pRequestHandler->Finalize();
     m_pRequestHandler = nullptr;
   }
@@ -183,12 +188,19 @@ int ServerImpl::Run() {
   // auto handler = boost::bind(&ServerImpl::HandlePipeMessage, this);
   // auto listener = boost::bind(&PipeServer::Listen, channel.get(), handler);
   //
-  auto listener = [this](PipeMessage msg, PipeServer::Respond resp) -> void {
+  auto listener = [this](HANDLE pipe, PipeMessage msg,
+                         PipeServer::Respond resp) -> void {
     std::lock_guard guard(g_api_mutex);
-    HandlePipeMessage(msg, resp);
+    HandlePipeMessage(pipe, msg, resp);
   };
-  pipeThread = std::make_unique<boost::thread>(
-      [this, &listener]() { channel->Listen(listener); });
+  auto on_disconnect = [this](HANDLE pipe) -> void {
+    std::lock_guard guard(g_api_mutex);
+    _OnPipeDisconnected(pipe);
+  };
+  pipeThread =
+      std::make_unique<boost::thread>([this, listener, on_disconnect]() {
+        channel->Listen(listener, on_disconnect);
+      });
 
   CMessageLoop theLoop;
   _Module.AddMessageLoop(&theLoop);
@@ -386,8 +398,29 @@ DWORD ServerImpl::OnChangePage(WEASEL_IPC_COMMAND uMsg,
   __result = _result;                     \
   }
 
+void ServerImpl::_OnPipeDisconnected(HANDLE pipe) {
+  if (!pipe || pipe == INVALID_HANDLE_VALUE)
+    return;
+  std::vector<DWORD> orphaned_sessions;
+  for (auto it = m_sessionPipeMap.begin(); it != m_sessionPipeMap.end();) {
+    if (it->second == pipe) {
+      orphaned_sessions.push_back(it->first);
+      it = m_sessionPipeMap.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (!m_pRequestHandler)
+    return;
+  for (DWORD session_id : orphaned_sessions) {
+    m_pRequestHandler->RemoveSession(session_id);
+  }
+}
+
 template <typename _Resp>
-void ServerImpl::HandlePipeMessage(PipeMessage pipe_msg, _Resp resp) {
+void ServerImpl::HandlePipeMessage(HANDLE pipe,
+                                   PipeMessage pipe_msg,
+                                   _Resp resp) {
   DWORD result;
 
   MAP_PIPE_MSG_HANDLE(pipe_msg.Msg, pipe_msg.wParam, pipe_msg.lParam)
@@ -411,20 +444,62 @@ void ServerImpl::HandlePipeMessage(PipeMessage pipe_msg, _Resp resp) {
   PIPE_MSG_HANDLE(WEASEL_IPC_TRAY_COMMAND, OnCommand);
   END_MAP_PIPE_MSG_HANDLE(result);
 
+  switch (pipe_msg.Msg) {
+    case WEASEL_IPC_START_SESSION:
+      if (result != 0 && pipe != INVALID_HANDLE_VALUE) {
+        m_sessionPipeMap[result] = pipe;
+      }
+      break;
+    case WEASEL_IPC_END_SESSION:
+      m_sessionPipeMap.erase(pipe_msg.lParam);
+      break;
+    case WEASEL_IPC_START_MAINTENANCE:
+    case WEASEL_IPC_END_MAINTENANCE:
+      m_sessionPipeMap.clear();
+      break;
+    case WEASEL_IPC_ECHO:
+      if (result == 0) {
+        m_sessionPipeMap.erase(pipe_msg.lParam);
+      } else if (pipe != INVALID_HANDLE_VALUE && pipe_msg.lParam != 0) {
+        m_sessionPipeMap[pipe_msg.lParam] = pipe;
+      }
+      break;
+    case WEASEL_IPC_PROCESS_KEY_EVENT:
+    case WEASEL_IPC_FOCUS_IN:
+    case WEASEL_IPC_FOCUS_OUT:
+    case WEASEL_IPC_UPDATE_INPUT_POS:
+    case WEASEL_IPC_COMMIT_COMPOSITION:
+    case WEASEL_IPC_CLEAR_COMPOSITION:
+    case WEASEL_IPC_SELECT_CANDIDATE_ON_CURRENT_PAGE:
+    case WEASEL_IPC_HIGHLIGHT_CANDIDATE_ON_CURRENT_PAGE:
+    case WEASEL_IPC_CHANGE_PAGE:
+      if (pipe != INVALID_HANDLE_VALUE && pipe_msg.lParam != 0) {
+        auto it = m_sessionPipeMap.find(pipe_msg.lParam);
+        if (it != m_sessionPipeMap.end()) {
+          it->second = pipe;
+        }
+      }
+      break;
+    default:
+      break;
+  }
+
   resp(result);
 }
 
 PipeServer::PipeServer(std::wstring&& pn_cmd, SECURITY_ATTRIBUTES* s)
     : PipeChannel(std::move(pn_cmd), s) {}
 
-void PipeServer::Listen(ServerHandler const& handler) {
+void PipeServer::Listen(ServerHandler const& handler,
+                        DisconnectHandler const& on_disconnect) {
   for (;;) {
     HANDLE pipe = INVALID_HANDLE_VALUE;
     try {
       boost::this_thread::interruption_point();
       pipe = _ConnectServerPipe(pname);
-      boost::thread th(
-          [&handler, pipe, this] { _ProcessPipeThread(pipe, handler); });
+      boost::thread th([handler, on_disconnect, pipe, this] {
+        _ProcessPipeThread(pipe, handler, on_disconnect);
+      });
     } catch (DWORD ex) {
       _FinalizePipe(pipe);
     }
@@ -434,17 +509,25 @@ void PipeServer::Listen(ServerHandler const& handler) {
 
 PipeServer::ServerRunner PipeServer::GetServerRunner(
     ServerHandler const& handler) {
-  return [&handler, this]() { Listen(handler); };
+  return [handler, this]() { Listen(handler); };
 }
 
-void PipeServer::_ProcessPipeThread(HANDLE pipe, ServerHandler const& handler) {
+void PipeServer::_ProcessPipeThread(HANDLE pipe,
+                                    ServerHandler const& handler,
+                                    DisconnectHandler const& on_disconnect) {
   try {
     for (;;) {
       Res msg;
       _Receive(pipe, &msg, sizeof(msg));
-      handler(msg, [this, pipe](Msg resp) { _Send(pipe, resp); });
+      handler(pipe, msg, [this, pipe](Msg resp) { _Send(pipe, resp); });
     }
   } catch (...) {
+    if (on_disconnect) {
+      try {
+        on_disconnect(pipe);
+      } catch (...) {
+      }
+    }
     _FinalizePipe(pipe);
   }
 }

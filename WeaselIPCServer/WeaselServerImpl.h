@@ -96,12 +96,14 @@ class ServerImpl : public CWindowImpl<ServerImpl, CWindow, ServerWinTraits>
 
  private:
   void _Finailize();
+  void _OnPipeDisconnected(HANDLE pipe);
   template <typename _Resp>
-  void HandlePipeMessage(PipeMessage pipe_msg, _Resp resp);
+  void HandlePipeMessage(HANDLE pipe, PipeMessage pipe_msg, _Resp resp);
 
   std::unique_ptr<PipeServer> channel;
   std::unique_ptr<boost::thread> pipeThread;
   RequestHandler* m_pRequestHandler;  // reference
+  std::map<DWORD, HANDLE> m_sessionPipeMap;
   std::map<UINT, CommandHandler> m_MenuHandlers;
   std::function<void()> m_trayRefreshCallback;
   HMODULE m_hUser32Module;

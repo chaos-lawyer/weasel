@@ -85,6 +85,7 @@ class RimeWithWeaselHandler : public weasel::RequestHandler {
 
  private:
   void _Setup();
+  void _CleanupStaleSessions();
   void _ServiceCloud(RimeSessionId session_id);
   std::unique_ptr<cloud::CloudCandidateManager> m_cloud;
   std::map<RimeSessionId, cloud::CloudQueryContext> m_cloud_queries;
@@ -117,7 +118,12 @@ class RimeWithWeaselHandler : public weasel::RequestHandler {
   void _UpdateInlinePreeditStatus(WeaselSessionId ipc_id);
 
   RimeSessionId to_session_id(WeaselSessionId ipc_id) {
-    return m_session_status_map[ipc_id].session_id;
+    const auto it = m_session_status_map.find(ipc_id);
+    return it != m_session_status_map.end() ? it->second.session_id : 0;
+  }
+  SessionStatus* find_session_status(WeaselSessionId ipc_id) {
+    const auto it = m_session_status_map.find(ipc_id);
+    return it != m_session_status_map.end() ? &it->second : nullptr;
   }
   SessionStatus& get_session_status(WeaselSessionId ipc_id) {
     return m_session_status_map[ipc_id];
